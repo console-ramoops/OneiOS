@@ -1504,6 +1504,24 @@ The VPN consent flow still needs a phone test.
 The "build and release" workflow, `.github/workflows/release.yml`, builds the runtime and app. It calls
 `.github/workflows/metal-plugin.yml` for the native Reims guest. Manual runs of that workflow still build
 the hosted Metal plug-in for a selected target.
+The `kernel-and-scripts` host shard also checks Linux linker libdispatch discovery
+with offline Swift and library-cache fixtures before the guest build.
+On non-release runs, `ikernel-android` also runs the prepared Metal2Vulkan
+memoryless scratch tests and drawable load/present pixel checks on CPU Vulkan
+with Khronos validation. Tests compile on the host, then Cargo's Linux target
+runner executes them through the prepared source's `scripts/lavapipe-image/lavapipe-image run`.
+Its `ensure` command checks the bootstrap checksum, signed archive packages, exact
+versions and conformance ledger before testing. The source currently pins
+Mesa 26.2.4, LLVM 23.1.1 and Vulkan loader/layers 1.4.363.0. Docker or Podman is required.
+The image uses its own LLVM, layer and ICD, not Ubuntu's older Mesa or host environment paths.
+Only pinned upstream image tooling runs Python internally; no new build entry point is added.
+The image's downloads have an Actions cache written only by trusted main pushes.
+The job saves the verified package versions, assembler version, Vulkan device summary
+and unfiltered test output in `ci-native-gpu-tests/scratch-tests.log`, alongside its
+generated `scratch-tests.Cargo.lock`. These are host pixel/initialization
+checks, not M55 UI performance measurements. Missing LLVM assembly support
+fails the tests instead of silently skipping shader fixtures. Release runs skip this added
+test step; run the host checks separately before releasing.
 
 ```
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)

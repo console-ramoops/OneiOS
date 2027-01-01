@@ -16,6 +16,7 @@
 #            Headers come from it; the link is against the iOS 27 stubs below.
 #   linker   macOS: Xcode's ld. Linux: Apple's ld64-956.6 (cctools-port at the kernel's pin, kernel/pins.sh) built
 #            with Apple's libtapi, so that it reads .tbd stubs: the kernel's ld64 in out/toolchain is built without it.
+#            Uses system libdispatch or Swift's copy (including /usr/local/swift), even outside ldconfig's cache.
 #   clang    macOS: Xcode's. Linux: arm64e iOS and -fno-objc-msgsend-selector-stubs support.
 #   stubs    out/ios27-tbd: what iOS 27.2.1 (24B156) exports, from the guest's own shared cache. Derived from
 #            Apple's binaries: never committed.
@@ -48,12 +49,20 @@ build_ld() {
   done <<ROWS
 $(pin_rows "$PINS_TOOLCHAIN")
 ROWS
-  local cpp="" ld="-Wl,-rpath,$PREFIX/lib"
+  local cpp="" ld="-Wl,-rpath,$PREFIX/lib" lib="" d dispatch_library candidate
   if ! [ -e /usr/include/dispatch/dispatch.h ]; then
-    for d in /usr/lib/swift /usr/lib/swift/usr/lib/swift /usr/share/swift/usr/lib/swift; do
+    for d in /usr/lib/swift /usr/lib/swift/usr/lib/swift /usr/share/swift/usr/lib/swift /usr/local/swift/usr/lib/swift; do
       if [ -e "$d/dispatch/dispatch.h" ]; then
-        lib=$(dirname "$(ldconfig -p | awk '/libdispatch.so / && !seen {print $NF; seen = 1}')")
-        [ -n "$lib" ] || lib="$d/linux"
+        # Swift's libraries may not be indexed; dirname of an empty cache result would give ".".
+        dispatch_library=$({ ldconfig -p 2>/dev/null || true; } | awk '/libdispatch\.so / && !seen {print $NF; seen = 1}')
+        if [ -z "$dispatch_library" ] || [ ! -e "$dispatch_library" ]; then
+          dispatch_library=
+          for candidate in "$d/linux/libdispatch.so" "$d/libdispatch.so"; do
+            if [ -e "$candidate" ]; then dispatch_library=$candidate; break; fi
+          done
+        fi
+        [ -n "$dispatch_library" ] || { echo "ios-toolchain: libdispatch headers in $d but no libdispatch.so" >&2; return 1; }
+        lib=$(dirname "$dispatch_library")
         cpp="-I$d -I$d/Block"; ld="$ld -L$lib -Wl,-rpath,$lib"
         break
       fi

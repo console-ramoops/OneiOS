@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Thu, 31 Dec 2026 15:15:00 +0000
+Subject: [PATCH] FD644: keep emulated scratch initialized independently of usage
+
+The scratch eligibility regression caught BGRA10XR passing the guard:
+Plan::extended describes VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, not Metal
+extended-range emulation. A single-plane XR image can have that flag off
+without being a direct colour format.
+
+Require FormatEmulation::Direct as intended by overlay 0043. Keep its
+other descriptor, backing and device gates, all pass clears and barriers.
+Check the single-plane XR plans explicitly, retain every prior negative
+case, name failing formats, and cover ordinary BGRA and sRGB scratch.
+
+This is a separate corrective overlay; no upstream patch is replaced.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+index ca50ed1..9291aae 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+@@ -48,11 +48,16 @@ fn scratch_zero_elision_keeps_persistent_and_complex_textures_initialized() {
+     };
+     for pixel_format in [
+         PF::RGBA8Unorm,
++        PF::BGRA8Unorm,
++        PF::RGBA8UnormSRGB,
+         PF::RG16Float,
+         PF::RGBA16Float,
+         PF::RGBA32Uint,
+     ] {
+-        assert!(eligible(&TextureDescriptor { pixel_format, ..d }));
++        assert!(
++            eligible(&TextureDescriptor { pixel_format, ..d }),
++            "{pixel_format:?}: direct colour scratch can skip its allocation clear"
++        );
+     }
+     for storage_mode in [S::Private, S::Shared, S::Managed] {
+         assert!(!eligible(&TextureDescriptor { storage_mode, ..d }));
+@@ -84,15 +89,44 @@ fn scratch_zero_elision_keeps_persistent_and_complex_textures_initialized() {
+         PF::Depth32FloatStencil8,
+         PF::RGB10A82PXR10,
+         PF::BGRA10XR,
++        PF::BGR10XR,
++        PF::BGR10XRSRGB,
++        PF::ARGB8Unorm,
+         PF::RGB9E5Float,
+     ] {
+-        assert!(!eligible(&TextureDescriptor { pixel_format, ..d }));
++        assert!(
++            !eligible(&TextureDescriptor { pixel_format, ..d }),
++            "{pixel_format:?}: complex scratch keeps its allocation clear"
++        );
+     }
+     let mut swizzled = d;
+     swizzled.swizzle.red = TextureSwizzle::Blue;
+     assert!(!eligible(&swizzled));
+ }
+ 
++#[test]
++fn scratch_zero_elision_requires_direct_format_not_only_plain_vulkan_usage() {
++    use metal2vulkan::metal::format::FormatEmulation;
++
++    let (_, dev) = profile("lavapipe");
++    for pixel_format in [PF::BGRA10XR, PF::BGR10XR] {
++        let mut d = TextureDescriptor::new(TT::Type2D, pixel_format, 64, 64);
++        d.storage_mode = S::Memoryless;
++        d.usage = TU::RENDER_TARGET;
++        let (_, usage) = checked(&d).expect("valid descriptor");
++        let plan = form(&dev, &d, usage).expect("planned XR format");
++        assert_eq!(plan.emulation, FormatEmulation::ExtendedRangeUnorm);
++        // XR emulation does not need VK_IMAGE_CREATE_EXTENDED_USAGE_BIT.
++        assert!(!plan.extended);
++        assert!(plan.alias.is_none() && plan.attachment_word.is_none());
++        assert!(plan.second_of(&d).is_none());
++        assert!(
++            !skip_scratch_zero(&d, &plan),
++            "{pixel_format:?}: a single-plane XR target keeps its allocation clear"
++        );
++    }
++}
++
+ fn valid_transient_image_usage(usage: vk::ImageUsageFlags) -> bool {
+     use vk::ImageUsageFlags as U;
+     let allowed = U::COLOR_ATTACHMENT | U::DEPTH_STENCIL_ATTACHMENT | U::INPUT_ATTACHMENT;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 52f4796..96a0cf1 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -6289,6 +6289,7 @@ fn skip_scratch_zero(d: &TextureDescriptor, plan: &Plan) -> bool {
+         && d.array_length == 1
+         && d.swizzle == TextureSwizzleChannels::DEFAULT
+         && plan.aspects == vk::ImageAspectFlags::COLOR
++        && plan.emulation == FormatEmulation::Direct
+         && !plan.extended
+         && plan.alias.is_none()
+         && plan.attachment_word.is_none()

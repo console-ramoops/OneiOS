@@ -1,0 +1,715 @@
+From d16e62e0e43e1b2078cd1c2dcf27f1ed4b9646a2 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 1 Jan 2027 00:26:04 +0530
+Subject: [PATCH] FD644: add opt-in restart-site and texture-clear diagnostics
+
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  13 +
+ crates/metal2vulkan-runtime/src/diag_trace.rs | 228 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ .../src/render_encoder.rs                     |  39 ++-
+ crates/metal2vulkan-runtime/src/submit.rs     |  82 ++++++-
+ .../src/tests/one_path.rs                     |   5 +
+ crates/metal2vulkan-runtime/src/texture.rs    |  61 +++++
+ .../src/texture/contents.rs                   |   1 +
+ 8 files changed, 424 insertions(+), 6 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/diag_trace.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b71b382..6e31452 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1777,6 +1777,18 @@ impl Device {
+         device.shared.core.counters.rise(Gauge::HandlesOut);
+         // A thread that does not start drops the device, which stops those that did.
+         let core = &device.shared.core;
++        if crate::diag_trace::enabled() {
++            eprintln!(
++                "metal2vulkan: diag caps: unified_layouts={} feedback_loop={} render_pass_inputs={} raster_order={} raster_order_all={} separate_input_stores={} lazily_allocated=0x{:x}",
++                core.unified_layouts,
++                core.feedback_loop,
++                core.render_pass_inputs,
++                core.raster_order,
++                core.raster_order_all,
++                core.separate_input_stores,
++                core.lazily_allocated
++            );
++        }
+         memory::stock(core);
+         let reaper = spawn("m2v-reaper", core, Role::Reaper, reaper::run)?;
+         lock(&device.shared.threads).reaper = Some(reaper);
+@@ -3156,6 +3168,7 @@ impl Drop for Shared {
+ impl Drop for Core {
+     fn drop(&mut self) {
+         self.wait_idle();
++        crate::diag_trace::dump("exit");
+         // The stage entries go with the core.
+         self.counters.set(Gauge::StageEntries, 0);
+         self.counters.set(Gauge::StageEntryBytes, 0);
+diff --git a/crates/metal2vulkan-runtime/src/diag_trace.rs b/crates/metal2vulkan-runtime/src/diag_trace.rs
+new file mode 100644
+index 0000000..d4b1e3c
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/diag_trace.rs
+@@ -0,0 +1,228 @@
++//! Opt-in diagnostics for FD644 pass restarts and allocation-time texture clears.
++//! Controlled by `ONEIOS_FD644_DIAG=1`; zero allocations and zero locks when unset.
++
++use crate::{PixelFormat, StorageMode, TextureUsage};
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++
++const DUMP_INTERVAL_NS: u64 = 30_000_000_000;
++const TOP_CLEARS: usize = 20;
++
++/// Render-pass restart sites in `render_encoder.rs`.
++/// Memory/texture barrier and `unslotted_read` (added by later userland patches) show as `other`.
++#[derive(Clone, Copy, Debug)]
++#[repr(usize)]
++pub(crate) enum RestartSite {
++    OversBetween = 0,
++    OrderFetchSplit = 1,
++    WritesOrdered = 2,
++    UseInputs = 3,
++    FeedbackMoves = 4,
++    RenderStill = 5,
++    ShadowCopies = 6,
++    ExecutionCounts = 7,
++    BeyondOwed = 8,
++    MoveImages = 9,
++    DrawAliases = 10,
++    VertexWaits = 11,
++}
++
++const SITE_COUNT: usize = 12;
++const SITE_NAMES: [&str; SITE_COUNT] = [
++    "overs_between",
++    "fetch_split",
++    "writes_ordered",
++    "use_inputs",
++    "feedback_moves",
++    "render_still",
++    "shadow_copies",
++    "exec_counts",
++    "beyond_owed",
++    "move_images",
++    "draw_aliases",
++    "vertex_waits",
++];
++
++/// Why a texture's allocation-time zero clear was skipped or executed.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) enum ClearReason {
++    Skipped,
++    Standalone,
++    CurrentHolding,
++    NotCleared,
++    Stopped,
++    Blocked,
++    Collided,
++    OtherHoming,
++}
++
++/// Metadata captured at image creation only when `ONEIOS_FD644_DIAG=1`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct ClearMeta {
++    pub(crate) storage_mode: StorageMode,
++    pub(crate) pixel_format: PixelFormat,
++    pub(crate) usage: TextureUsage,
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) samples: u32,
++    pub(crate) levels: u32,
++    pub(crate) layers: u32,
++    pub(crate) second_plane: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++struct ClearKey {
++    reason: ClearReason,
++    meta: ClearMeta,
++    zero_kind: u8,
++}
++
++#[derive(Default)]
++struct State {
++    actual_count: u64,
++    actual_bytes: u64,
++    skipped_count: u64,
++    skipped_bytes: u64,
++    by_key: HashMap<ClearKey, (u64, u64)>,
++}
++
++static RESTART_SITES: [AtomicU64; SITE_COUNT] = [const { AtomicU64::new(0) }; SITE_COUNT];
++static RESTART_ACTUAL: AtomicU64 = AtomicU64::new(0);
++static LAST_DUMP_NS: AtomicU64 = AtomicU64::new(0);
++static CLEARS: OnceLock<Mutex<State>> = OnceLock::new();
++
++pub(crate) fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("ONEIOS_FD644_DIAG").is_ok_and(|v| v == "1"))
++}
++
++#[inline]
++pub(crate) fn restart(site: RestartSite) {
++    if enabled() {
++        RESTART_SITES[site as usize].fetch_add(1, Relaxed);
++    }
++}
++
++#[inline]
++pub(crate) fn restart_actual() {
++    if enabled() {
++        RESTART_ACTUAL.fetch_add(1, Relaxed);
++        maybe_dump();
++    }
++}
++
++pub(crate) fn record_clear(meta: ClearMeta, zero_kind: u8, bytes: u64, reason: ClearReason) {
++    if !enabled() {
++        return;
++    }
++    let key = ClearKey {
++        reason,
++        meta,
++        zero_kind,
++    };
++    let mutex = CLEARS.get_or_init(Mutex::default);
++    if let Ok(mut state) = mutex.lock() {
++        if reason == ClearReason::Skipped {
++            state.skipped_count += 1;
++            state.skipped_bytes += bytes;
++        } else {
++            state.actual_count += 1;
++            state.actual_bytes += bytes;
++        }
++        let entry = state.by_key.entry(key).or_insert((0, 0));
++        entry.0 += 1;
++        entry.1 += bytes;
++    }
++    maybe_dump();
++}
++
++fn maybe_dump() {
++    let now = crate::host_time();
++    let prev = LAST_DUMP_NS.load(Relaxed);
++    if prev == 0 {
++        let _ = LAST_DUMP_NS.compare_exchange(0, now, Relaxed, Relaxed);
++        return;
++    }
++    if now.saturating_sub(prev) < DUMP_INTERVAL_NS {
++        return;
++    }
++    if LAST_DUMP_NS
++        .compare_exchange(prev, now, Relaxed, Relaxed)
++        .is_ok()
++    {
++        dump("periodic");
++    }
++}
++
++pub(crate) fn dump(tag: &str) {
++    if !enabled() {
++        return;
++    }
++    let actual = RESTART_ACTUAL.load(Relaxed);
++    let mut parts = Vec::with_capacity(SITE_COUNT);
++    let mut sum = 0u64;
++    for (i, name) in SITE_NAMES.iter().enumerate() {
++        let n = RESTART_SITES[i].load(Relaxed);
++        sum += n;
++        if n != 0 {
++            parts.push(format!("{name}={n}"));
++        }
++    }
++    let other = actual.saturating_sub(sum);
++    if other != 0 {
++        parts.push(format!("other={other}"));
++    }
++    eprintln!(
++        "metal2vulkan: diag restarts ({tag}): actual={actual} [{}]",
++        parts.join(", ")
++    );
++    let snapshot = CLEARS.get().and_then(|mutex| {
++        mutex.lock().ok().map(|s| {
++            let mut rows: Vec<(ClearKey, u64, u64)> =
++                s.by_key.iter().map(|(&k, &(c, b))| (k, c, b)).collect();
++            rows.sort_by(|a, b| b.2.cmp(&a.2));
++            rows.truncate(TOP_CLEARS);
++            (
++                s.actual_count,
++                s.actual_bytes,
++                s.skipped_count,
++                s.skipped_bytes,
++                rows,
++            )
++        })
++    });
++    let Some((ac, ab, sc, sb, rows)) = snapshot else {
++        return;
++    };
++    eprintln!(
++        "metal2vulkan: diag clears ({tag}): actual={ac} ({} MiB) skipped={sc} ({} MiB)",
++        ab >> 20,
++        sb >> 20
++    );
++    for (key, count, bytes) in rows {
++        let m = key.meta;
++        let kind = match key.zero_kind {
++            0 => "color",
++            1 => "ds",
++            _ => "copy",
++        };
++        let plane = if m.second_plane { ",p2" } else { "" };
++        eprintln!(
++            "metal2vulkan: diag clear: {:?} st={:?} fmt={:?} u={:?} {}x{} s={} m={} l={} {}{}: {} ({} MiB)",
++            key.reason,
++            m.storage_mode,
++            m.pixel_format,
++            m.usage,
++            m.width,
++            m.height,
++            m.samples,
++            m.levels,
++            m.layers,
++            kind,
++            plane,
++            count,
++            bytes >> 20
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 234b843..fce2085 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -29,6 +29,7 @@ mod counters;
+ mod d3d11;
+ mod depth_stencil;
+ mod device;
++mod diag_trace;
+ mod dgc;
+ mod driver_bugs;
+ mod driver_guard;
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index a98dedc..1bb0f71 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3998,6 +3998,9 @@ impl RenderCommandEncoder {
+         self.shadows_written();
+         let took = (tracked_back && !copies.back.is_empty()) || !backs.is_empty();
+         let loaded = self.copies_load(&copies, &backs);
++        if self.begun || loaded {
++            crate::diag_trace::restart(crate::diag_trace::RestartSite::OversBetween);
++        }
+         self.interrupt(loaded, |building, _, pass| {
+             let owned = copies.back.iter_mut().chain(&mut copies.into);
+             pass.hold(owned.chain(backs.iter_mut().map(|(_, copy, _)| copy)));
+@@ -4410,6 +4413,9 @@ impl RenderCommandEncoder {
+             return Ok(());
+         }
+         if !self.pixel_regions() {
++            if self.begun {
++                crate::diag_trace::restart(crate::diag_trace::RestartSite::WritesOrdered);
++            }
+             return self.ordered();
+         }
+         // The subpass's second dependency on itself (`crate::render_pass`), or a dynamic
+@@ -4451,6 +4457,9 @@ impl RenderCommandEncoder {
+             }
+             return Ok(hazards);
+         }
++        if self.begun {
++            crate::diag_trace::restart(crate::diag_trace::RestartSite::OrderFetchSplit);
++        }
+         self.ordered()?;
+         Ok(0)
+     }
+@@ -4541,6 +4550,7 @@ impl RenderCommandEncoder {
+             self.pass.objects = Some(objects);
+             return Ok(());
+         }
++        crate::diag_trace::restart(crate::diag_trace::RestartSite::UseInputs);
+         self.interrupt(false, |building, _, pass| {
+             let command = building.ordered_command()?;
+             building.barrier(command, Reach::Commands, Metric::OtherBarriers);
+@@ -4625,6 +4635,9 @@ impl RenderCommandEncoder {
+                 images.push(layout_barrier(m.image, range, m.home, looped));
+             }
+         }
++        if self.begun {
++            crate::diag_trace::restart(crate::diag_trace::RestartSite::FeedbackMoves);
++        }
+         self.interrupt(false, |building, _, pass| {
+             let command = building.paying_command()?;
+             // Each range leaves its current layout, the rest of each image its home.
+@@ -4725,6 +4738,9 @@ impl RenderCommandEncoder {
+         }
+         (self.drew, self.owed, self.pixel_owed) = (false, false, false);
+         (self.read_alone, self.sampled_alone) = (0, 0);
++        if self.begun {
++            crate::diag_trace::restart(crate::diag_trace::RestartSite::RenderStill);
++        }
+         self.interrupt(false, |building, _, pass| {
+             let command = building.paying_command()?;
+             changed(pass);
+@@ -4994,6 +5010,9 @@ impl RenderCommandEncoder {
+         }
+         // The barrier below orders every earlier read before a later draw's writes too.
+         (self.read_alone, self.sampled_alone) = (0, 0);
++        if self.begun || loaded {
++            crate::diag_trace::restart(crate::diag_trace::RestartSite::ShadowCopies);
++        }
+         self.interrupt(loaded, |building, core, _| {
+             let command = building.ordered_command()?;
+             let memory = [memory_barrier(Reach::Commands)];
+@@ -7479,6 +7498,9 @@ impl RenderCommandEncoder {
+         // The kernel records no barrier before it: before the rendering began, the pass's first
+         // barrier orders its read of the range after every earlier command.
+         self.flush_away();
++        if self.begun {
++            crate::diag_trace::restart(crate::diag_trace::RestartSite::ExecutionCounts);
++        }
+         self.interrupt(false, |building, core, _| {
+             let command = building.ordered_command()?;
+             for (commands, part, counts) in runs.iter_mut() {
+@@ -8004,6 +8026,9 @@ impl RenderCommandEncoder {
+                 if !found.moves.is_empty() {
+                     self.feedback_moves(found.moves)?;
+                 } else if found.reads && found.beyond && self.owed {
++                    if self.begun {
++                        crate::diag_trace::restart(crate::diag_trace::RestartSite::BeyondOwed);
++                    }
+                     self.ordered()?;
+                 } else if found.reads {
+                     // The render pass self-dependency uses the 32-bit SHADER_READ mask.
+@@ -8169,6 +8194,9 @@ impl RenderCommandEncoder {
+         }
+         (self.drew, self.owed, self.pixel_owed) = (false, false, false);
+         (self.read_alone, self.sampled_alone) = (0, 0);
++        if self.begun {
++            crate::diag_trace::restart(crate::diag_trace::RestartSite::MoveImages);
++        }
+         self.interrupt(false, |building, _, _| building.move_images(moves))
+     }
+ 
+@@ -8257,6 +8285,9 @@ impl RenderCommandEncoder {
+             return Ok(());
+         }
+         self.shadows_written();
++        if self.begun {
++            crate::diag_trace::restart(crate::diag_trace::RestartSite::DrawAliases);
++        }
+         self.interrupt(false, |building, core, _| {
+             let command = building.current_command()?;
+             // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
+@@ -8701,6 +8732,7 @@ impl RenderCommandEncoder {
+             trace.interrupt();
+         }
+         building.count(Metric::RenderingInterrupts);
++        crate::diag_trace::restart_actual();
+         // The rendering's end resolved each resolve of the pass, as the encoder's end does again.
+         if self.pass.resolving {
+             building.count_by(Metric::Resolves, self.pass.resolves().count() as u64);
+@@ -8909,7 +8941,12 @@ impl RenderCommandEncoder {
+                     || (unseen.placed() && placed(draws))
+             });
+         match waits {
+-            true => self.ordered(),
++            true => {
++                if self.begun {
++                    crate::diag_trace::restart(crate::diag_trace::RestartSite::VertexWaits);
++                }
++                self.ordered()
++            }
+             false => Ok(()),
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index a7779ac..7b9876d 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -680,6 +680,14 @@ impl Upload {
+             // the transfer destination layout.
+             unsafe { zeroing.record(device, self.command, zeros) };
+             core.counters.texture_cleared(zeroing.bytes);
++            if let Some(meta) = zeroing.diag_meta {
++                crate::diag_trace::record_clear(
++                    meta,
++                    zeroing.zero_kind(),
++                    zeroing.bytes,
++                    zeroing.diag_reason,
++                );
++            }
+         }
+         let moves: Vec<_> = zeroings.iter().map(|zeroing| zeroing.home).collect();
+         barrier(moves.as_slice(), &[]);
+@@ -884,6 +892,15 @@ impl Upload {
+ 
+ /// One queue's group: what one `vkQueueSubmit2` submits of it. The empty one ([`Default`]) is a
+ /// submission of no command buffer's: an upload alone.
++struct SkipCtx<'a> {
++    skip: &'a [vk::Image],
++    blocked: &'a [vk::Image],
++    backs: &'a [over::Back],
++    overs: &'a [OverCopy],
++    stopped: bool,
++    standalone: bool,
++}
++
+ #[derive(Default)]
+ struct OverwrittenBatch {
+     skip: Vec<vk::Image>,
+@@ -2506,7 +2523,7 @@ impl WorkState {
+         released: &AtomicU64,
+         value: u64,
+         through: u64,
+-        skip_zero: &[vk::Image],
++        skip_ctx: &SkipCtx<'_>,
+     ) -> Vec<Upload> {
+         let within = (self.sealed.iter())
+             .take_while(|upload| upload.number <= through)
+@@ -2541,8 +2558,37 @@ impl WorkState {
+             for image in upload.homes.drain(..).filter_map(|home| home.upgrade()) {
+                 // One an upload copied to or from was moved before its copy, and is held.
+                 if let Some(mut homing) = image.homing() {
+-                    if skip_zero.contains(&homing.first.image) {
+-                        let _ = homing.skip_zero();
++                    if skip_ctx.skip.contains(&homing.first.image) {
++                        if let Some(skipped) = homing.skip_zero() {
++                            if let Some(meta) = image.clear_meta() {
++                                crate::diag_trace::record_clear(
++                                    meta,
++                                    image.zero_kind(),
++                                    skipped,
++                                    crate::diag_trace::ClearReason::Skipped,
++                                );
++                            }
++                        }
++                    } else if let Some(zeroing) = homing.zero.as_mut() {
++                        let img = homing.first.image;
++                        zeroing.diag_reason = if skip_ctx.standalone {
++                            crate::diag_trace::ClearReason::Standalone
++                        } else if skip_ctx.backs.iter().any(|(_, c, _)| c.image == img)
++                            || skip_ctx.overs.iter().any(|c| c.image == img)
++                        {
++                            crate::diag_trace::ClearReason::Collided
++                        } else if skip_ctx.blocked.contains(&img) {
++                            crate::diag_trace::ClearReason::Blocked
++                        } else if skip_ctx.stopped {
++                            crate::diag_trace::ClearReason::Stopped
++                        } else if homing.buffer.is_some()
++                            || homing.restore.is_some()
++                            || zeroing.zero_kind() >= 2
++                        {
++                            crate::diag_trace::ClearReason::OtherHoming
++                        } else {
++                            crate::diag_trace::ClearReason::NotCleared
++                        };
+                     }
+                     homes.push(homing);
+                     held.push(Held::Texture(image));
+@@ -3358,7 +3404,20 @@ impl WorkState {
+                     && !batch.overs.iter().any(|copy| copy.image == image)
+             })
+             .collect();
+-        let uploads = self.take_uploads(core, released, uploaded, through, &skip_zero);
++        let uploads = self.take_uploads(
++            core,
++            released,
++            uploaded,
++            through,
++            &SkipCtx {
++                skip: &skip_zero,
++                blocked: &batch.overwritten.blocked,
++                backs: &batch.backs,
++                overs: &batch.overs,
++                stopped: batch.overwritten.stopped,
++                standalone: false,
++            },
++        );
+         Some((value, alone.then_some(uploaded), uploads, batch))
+     }
+ 
+@@ -3791,7 +3850,20 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     }
+     if state.flush > 0 && !sent && !state.lost() {
+         let (earlier, value) = (state.progress, state.progress + 1);
+-        let uploads = state.take_uploads(core, &work.released, value, 0, &[]);
++        let uploads = state.take_uploads(
++            core,
++            &work.released,
++            value,
++            0,
++            &SkipCtx {
++                skip: &[],
++                blocked: &[],
++                backs: &[],
++                overs: &[],
++                stopped: false,
++                standalone: true,
++            },
++        );
+         if !uploads.is_empty() {
+             state.progress = value;
+             drop(state);
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 16737d9..2913eb9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -108,6 +108,11 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "std::env::var(\"ONEIOS_FD644_SKIP_OVERWRITTEN_ZERO\")",
+     ),
++    // OneiOS FD644: opt-in restart-site and clear breakdown diagnostics.
++    (
++        "metal2vulkan-runtime/src/diag_trace.rs",
++        "*ON.get_or_init(|| std::env::var(\"ONEIOS_FD644_DIAG\").is_ok_and(|v| v == \"1\"))",
++    ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+         "let driver_version = properties.properties.driver_version;",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 917d777..99c9b35 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1196,6 +1196,8 @@ pub(crate) struct Image {
+     /// How the move home zeroes it, for an image the runtime places for a texture of its own
+     /// (`Source::Plain`); `None` for every other image.
+     zero: Option<Zero>,
++    /// Optional diagnostic descriptor metadata captured only when `ONEIOS_FD644_DIAG=1`.
++    clear_meta: Option<Box<crate::diag_trace::ClearMeta>>,
+     /// The mark of the last release of a texture over it, its own or a view's ([`TextureInner`]'s
+     /// drop): what the work that could reach it through their views and set 1 had committed by
+     /// then. Its release waits for that, not for the commits made by the time its last holder,
+@@ -1615,6 +1617,24 @@ pub(crate) struct Zeroing {
+     /// The move from that layout to the image's home layout, after the zeroing's writes: a
+     /// barrier of the same layout where it is home.
+     pub(crate) home: vk::ImageMemoryBarrier2<'static>,
++    /// Optional diagnostic metadata and reason, populated only when `ONEIOS_FD644_DIAG=1`.
++    pub(crate) diag_meta: Option<crate::diag_trace::ClearMeta>,
++    pub(crate) diag_reason: crate::diag_trace::ClearReason,
++}
++
++impl Zeroing {
++    /// Diagnostic encoding of the zeroing command kind (`0` color, `1` depth-stencil, `2` copy).
++    pub(crate) fn zero_kind(&self) -> u8 {
++        zero_kind_of(self.zero)
++    }
++}
++
++fn zero_kind_of(zero: Zero) -> u8 {
++    match zero {
++        Zero::Color => 0,
++        Zero::DepthStencil => 1,
++        Zero::Copy { .. } => 2,
++    }
+ }
+ 
+ impl Zeroing {
+@@ -1919,6 +1939,8 @@ impl Image {
+                     .dst_access_mask(every)
+                     .old_layout(transfer)
+                     .new_layout(self.home),
++                diag_meta: self.clear_meta.as_deref().copied(),
++                diag_reason: crate::diag_trace::ClearReason::CurrentHolding,
+             }),
+             restore: None,
+         })
+@@ -1939,6 +1961,16 @@ impl Image {
+         .then_some(self.image)
+     }
+ 
++    /// Diagnostic metadata captured when `ONEIOS_FD644_DIAG=1`.
++    pub(crate) fn clear_meta(&self) -> Option<crate::diag_trace::ClearMeta> {
++        self.clear_meta.as_deref().copied()
++    }
++
++    /// Diagnostic encoding of this image's zero kind (`0` color, `1` depth-stencil, `2` copy).
++    pub(crate) fn zero_kind(&self) -> u8 {
++        self.zero.map_or(2, zero_kind_of)
++    }
++
+     /// Its move home is owed, recorded by the next upload that holds it ([`homing`](Self::homing)):
+     /// a new image's, or a drawable's at each acquire. Under the work lock.
+     pub(crate) fn owe_home(&self) {
+@@ -2020,6 +2052,7 @@ impl Image {
+             released: Mutex::new(None),
+             waiting: AtomicBool::new(false),
+             zero: None,
++            clear_meta: None,
+             imported: None,
+             drawable: None,
+             plane: None,
+@@ -2967,6 +3000,7 @@ impl Device {
+             waiting: AtomicBool::new(false),
+             imported: None,
+             zero: None,
++            clear_meta: None,
+             drawable: Some(Drawable {
+                 turn: Mutex::new(TurnState {
+                     turn: Turn::New,
+@@ -3478,6 +3512,19 @@ impl Device {
+             released: Mutex::new(None),
+             waiting: AtomicBool::new(false),
+             zero,
++            clear_meta: (zero.is_some() && crate::diag_trace::enabled()).then(|| {
++                Box::new(crate::diag_trace::ClearMeta {
++                    storage_mode: d.storage_mode,
++                    pixel_format: d.pixel_format,
++                    usage: d.usage,
++                    width: d.width,
++                    height: d.height,
++                    samples: d.sample_count,
++                    levels: d.mipmap_level_count,
++                    layers: d.array_length,
++                    second_plane: false,
++                })
++            }),
+             drawable: None,
+             plane,
+             copied_over: (named.as_ref())
+@@ -6571,6 +6618,19 @@ fn second_plane(
+         released: Mutex::new(None),
+         waiting: AtomicBool::new(false),
+         zero: zeroed.then(|| Zero::of(plan, d.mipmap_level_count, shape)),
++        clear_meta: (zeroed && crate::diag_trace::enabled()).then(|| {
++            Box::new(crate::diag_trace::ClearMeta {
++                storage_mode: d.storage_mode,
++                pixel_format: d.pixel_format,
++                usage: d.usage,
++                width: d.width,
++                height: d.height,
++                samples: d.sample_count,
++                levels: d.mipmap_level_count,
++                layers: d.array_length,
++                second_plane: true,
++            })
++        }),
+         imported: None,
+         drawable: None,
+         plane: None,
+@@ -13390,6 +13450,7 @@ impl Device {
+             waiting: AtomicBool::new(false),
+             imported: None,
+             zero: None,
++            clear_meta: None,
+             drawable: None,
+             plane: None,
+             copied_over: false,
+diff --git a/crates/metal2vulkan-runtime/src/texture/contents.rs b/crates/metal2vulkan-runtime/src/texture/contents.rs
+index 09864eb..e276770 100644
+--- a/crates/metal2vulkan-runtime/src/texture/contents.rs
++++ b/crates/metal2vulkan-runtime/src/texture/contents.rs
+@@ -587,6 +587,7 @@ impl TextureInner {
+             released: Mutex::new(None),
+             waiting: AtomicBool::new(false),
+             zero: None,
++            clear_meta: None,
+             imported: None,
+             drawable: None,
+             plane: None,
+-- 
+2.98.0
+

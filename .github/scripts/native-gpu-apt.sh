@@ -1,13 +1,31 @@
 #!/usr/bin/env bash
-# Install only missing/old native GPU build tools on Ubuntu CI. Cache the small
-# authenticated .deb downloads, not the runner's apt state or executables.
+# CACHE_DIRECTORY installs missing/old native GPU build tools on Ubuntu CI and
+# caches authenticated .debs. llvm23-source configures the shared LLVM source.
+# GPU regression execution uses the prepared Metal2Vulkan lavapipe image instead.
 set -euo pipefail
 
-cache=${1:?usage: native-gpu-apt.sh CACHE_DIRECTORY}
 : "${RUNNER_TEMP:?this helper is for a disposable GitHub runner}"
 sources=/etc/apt/sources.list.d/ubuntu.sources
 apt_opts=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-
   -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+
+setup_llvm23_source() {
+  if [[ ! -f /etc/apt/sources.list.d/llvm-23.list ]]; then
+    curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+      | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+    echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
+      | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+  fi
+}
+
+case ${1:-} in
+  llvm23-source)
+    setup_llvm23_source
+    exit 0
+    ;;
+esac
+
+cache=${1:?usage: native-gpu-apt.sh CACHE_DIRECTORY | llvm23-source}
 
 version_at_least() {
   local version=$1 major=$2 minor=$3

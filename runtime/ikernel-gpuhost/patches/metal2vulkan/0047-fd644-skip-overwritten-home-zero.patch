@@ -1,0 +1,668 @@
+From 2cd48ec29d6a9179dc87446dc909ff210ffe2d91 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 1 Jan 2027 00:09:37 +0530
+Subject: [PATCH] FD644: skip home zero clears overwritten whole by draining
+ batch
+
+---
+ crates/metal2vulkan-runtime/src/command.rs    | 106 ++++++++++++
+ crates/metal2vulkan-runtime/src/device.rs     |  20 +++
+ .../src/render_encoder.rs                     |   2 +
+ crates/metal2vulkan-runtime/src/submit.rs     |  53 +++++-
+ .../src/tests/memoryless_transient.rs         | 160 +++++++++++++++++-
+ .../src/tests/one_path.rs                     |   5 +
+ crates/metal2vulkan-runtime/src/texture.rs    | 100 +++++++++++
+ 7 files changed, 441 insertions(+), 5 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index ab9b7ce..1ebd31d 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -674,6 +674,21 @@ pub(crate) struct Gpu {
+     /// The first of its commands that may reach a resource past what it keeps
+     /// ([`Building::reaches_unbound`]); None where every command reaches only what it keeps.
+     pub(crate) unbound: Option<Unbound>,
++    /// Unhomed zero-initialized images cleared whole or touched before any unbound read
++    /// or wait in the first segment (`0047`).
++    pub(crate) overwritten: Option<Box<Overwritten>>,
++}
++
++/// Unhomed standalone images tracked within a command buffer's first wait-free segment.
++#[derive(Default)]
++pub(crate) struct Overwritten {
++    /// Images cleared across all texels and aspects before any prior `hold_texture` or
++    /// unbound read in this command buffer.
++    pub(crate) cleared: Vec<vk::Image>,
++    /// Images touched by `hold_texture` while still unhomed.
++    pub(crate) seen: Vec<vk::Image>,
++    /// Set once a command may read through an unbound handle.
++    pub(crate) stopped: bool,
+ }
+ 
+ /// What makes a command buffer reach a resource past the objects it keeps ([`Gpu::kept`],
+@@ -768,6 +783,7 @@ impl Gpu {
+             coherence,
+             invalid_resource,
+             unbound,
++            overwritten,
+         } = self;
+         empty(segments, SEGMENTS_KEPT);
+         empty(blocks, KEPT_BOUND);
+@@ -782,6 +798,7 @@ impl Gpu {
+         *coherence = None;
+         *invalid_resource = false;
+         *unbound = None;
++        *overwritten = None;
+         Used {
+             recorder: recorder.take(),
+             ring: std::mem::take(ring),
+@@ -3445,6 +3462,9 @@ impl Building {
+     /// A command recorded may read through something other than its bound slots.
+     pub(crate) fn note_reads_unbound(&mut self) {
+         self.reads_unbound = true;
++        if self.device.core().skip_overwritten_zero.load(Relaxed) {
++            self.gpu.overwritten.get_or_insert_with(Box::default).stopped = true;
++        }
+     }
+ 
+     /// A command recorded may write through something other than its bound slots.
+@@ -3554,6 +3574,80 @@ impl Building {
+         self.imaged_managed(texture);
+     }
+ 
++    /// Collects unhomed standalone images that `pass` clears whole before any prior use
++    /// or unbound read in this command buffer's first wait-free segment. Call before
++    /// `keep_texture` marks the pass's own attachments as seen.
++    pub(crate) fn overwritten_candidates(&self, pass: &crate::pass::Pass) -> Vec<vk::Image> {
++        if !self.device.core().skip_overwritten_zero.load(Relaxed)
++            || self.gpu.segments.len() != 1
++            || !self.gpu.segments[0].waits.is_empty()
++            || !self.gpu.segments[0].binary_waits.is_empty()
++            || self.gpu.overwritten.as_deref().is_some_and(|ow| ow.stopped)
++        {
++            return Vec::new();
++        }
++        let mut out = Vec::new();
++        for t in pass.targets() {
++            if t.ycbcr.is_some() || t.stand_in.is_some() {
++                continue;
++            }
++            let Some(image) = t.texture.unhomed_zero() else {
++                continue;
++            };
++            if out.contains(&image)
++                || self
++                    .gpu
++                    .overwritten
++                    .as_deref()
++                    .is_some_and(|ow| ow.seen.contains(&image))
++            {
++                continue;
++            }
++            let color_clear = t.attachment.aspects == vk::ImageAspectFlags::COLOR
++                && t.load == vk::AttachmentLoadOp::CLEAR;
++            let depth_clear = pass.depth.as_ref().is_some_and(|d| {
++                d.attachment.image == image
++                    && d.ycbcr.is_none()
++                    && d.stand_in.is_none()
++                    && d.load == vk::AttachmentLoadOp::CLEAR
++            });
++            let stencil_clear = pass.stencil.as_ref().is_some_and(|s| {
++                s.attachment.image == image
++                    && s.ycbcr.is_none()
++                    && s.stand_in.is_none()
++                    && s.load == vk::AttachmentLoadOp::CLEAR
++            });
++            if crate::texture::image_overwritten_whole(
++                t.texture.image_aspects(),
++                t.texture.is_view(),
++                t.texture.whole(),
++                t.attachment.extent,
++                t.attachment.volume,
++                pass.render_area,
++                color_clear,
++                depth_clear,
++                stencil_clear,
++            ) {
++                out.push(image);
++            }
++        }
++        out
++    }
++
++    /// Commits candidates from [`overwritten_candidates`](Self::overwritten_candidates)
++    /// once opening the pass can no longer fail.
++    pub(crate) fn record_overwritten(&mut self, images: Vec<vk::Image>) {
++        if images.is_empty() {
++            return;
++        }
++        let ow = self.gpu.overwritten.get_or_insert_with(Box::default);
++        for image in images {
++            if !ow.cleared.contains(&image) {
++                ow.cleared.push(image);
++            }
++        }
++    }
++
+     /// Keeps `texture` as [`keep_texture`](Self::keep_texture) does and lends it, by one lookup of
+     /// what the command buffer keeps, but for its image's Managed copies in: a texture with rows,
+     /// bound to a compute encoder's slot, is marked by the dispatch that uses its image, a slot
+@@ -3567,6 +3661,18 @@ impl Building {
+         // SAFETY: the caller uses the borrow only before the commit, and the lists are cleared
+         // only once the command buffer retired.
+         let (lent, first) = unsafe { self.gpu.kept.textures.keep_first(texture) };
++        if self.device.core().skip_overwritten_zero.load(Relaxed)
++            && self.gpu.segments.len() == 1
++            && self.gpu.segments[0].waits.is_empty()
++            && self.gpu.segments[0].binary_waits.is_empty()
++        {
++            if let Some(image) = texture.unhomed_zero() {
++                let ow = self.gpu.overwritten.get_or_insert_with(Box::default);
++                if !ow.seen.contains(&image) {
++                    ow.seen.push(image);
++                }
++            }
++        }
+         if first {
+             // A tiled texture takes a fill it owes as the submit thread stages this segment, where
+             // no submission took it first (`crate::tiled`).
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 1f2167e..b71b382 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -286,6 +286,9 @@ pub(crate) struct Core {
+     /// FD644 may omit the allocation-time zero of render-only memoryless scratch.
+     /// Its render pass still clears it before any attachment read.
+     pub(crate) skip_scratch_zero: AtomicBool,
++    /// FD644 may omit the allocation-time zero of a standalone image whose draining
++    /// submission clears the whole image before any read or unbound access.
++    pub(crate) skip_overwritten_zero: AtomicBool,
+     unified_memory: bool,
+     /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
+     /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
+@@ -1543,6 +1546,22 @@ impl Device {
+         if skip_scratch_zero {
+             eprintln!("metal2vulkan: FD644 memoryless scratch: pass clears kept, allocation zeros omitted");
+         }
++        let skip_overwritten_zero = cfg!(target_os = "android")
++            && crate::texture::fd644_skip_overwritten_zero(
++                vulkan12.driver_id,
++                properties
++                    .properties
++                    .device_name_as_c_str()
++                    .map_or(&[][..], std::ffi::CStr::to_bytes),
++                std::env::var("ONEIOS_FD644_SKIP_OVERWRITTEN_ZERO")
++                    .ok()
++                    .as_deref(),
++            );
++        if skip_overwritten_zero {
++            eprintln!(
++                "metal2vulkan: FD644 overwritten home zero: skipped when draining batch clears whole"
++            );
++        }
+         let core = Arc::new(Core {
+             instance,
+             physical: raw,
+@@ -1559,6 +1578,7 @@ impl Device {
+             device_local,
+             lazily_allocated,
+             skip_scratch_zero: AtomicBool::new(skip_scratch_zero),
++            skip_overwritten_zero: AtomicBool::new(skip_overwritten_zero),
+             unified_memory,
+             rebinds_arrays,
+             dump_spirv,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 1975e7f..a98dedc 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2003,6 +2003,7 @@ fn begin(
+     };
+     // A two-plane RGB attachment's texture reaches its chroma plane too, whole where the pass
+     // writes its image of floats whole (`Overs::before`): the store then writes both planes whole.
++    let overwritten = building.overwritten_candidates(pass);
+     let overs_before = || {
+         (pass.targets().map(|t| reached(t, pass.reach)))
+             .chain(resolves().map(|r| Reached::Texture(TextureObject::object(&r.texture))))
+@@ -2148,6 +2149,7 @@ fn begin(
+         };
+         trace.render(&core.device, command, pass, descriptor);
+     }
++    building.record_overwritten(overwritten);
+     if fragments || !unaliased.is_empty() {
+         let reach = if fragments {
+             Reach::Fragments
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index ef0626c..a7779ac 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -884,6 +884,13 @@ impl Upload {
+ 
+ /// One queue's group: what one `vkQueueSubmit2` submits of it. The empty one ([`Default`]) is a
+ /// submission of no command buffer's: an upload alone.
++#[derive(Default)]
++struct OverwrittenBatch {
++    skip: Vec<vk::Image>,
++    blocked: Vec<vk::Image>,
++    stopped: bool,
++}
++
+ #[derive(Default)]
+ struct Batch {
+     /// The place of the first command buffer with a segment in it.
+@@ -932,6 +939,9 @@ struct Batch {
+     /// The copies back owed first by textures over a Managed buffer's device copy whose ranges
+     /// meet those, for writes already submitted, with their images, which the upload keeps.
+     backs: Vec<over::Back>,
++    /// Unhomed standalone images whose plain zero clear the batch's leading wait-free
++    /// command buffers overwrite whole before any read (`0047`).
++    overwritten: OverwrittenBatch,
+     /// The Managed buffers its segments wrote whose textures over their device copies owe their
+     /// copies in once it is submitted, each tagged with its originating `(seq, segment_index)` so
+     /// partial OOM withdrawal settles only segments whose guest commands ran.
+@@ -2496,6 +2506,7 @@ impl WorkState {
+         released: &AtomicU64,
+         value: u64,
+         through: u64,
++        skip_zero: &[vk::Image],
+     ) -> Vec<Upload> {
+         let within = (self.sealed.iter())
+             .take_while(|upload| upload.number <= through)
+@@ -2529,7 +2540,10 @@ impl WorkState {
+             }
+             for image in upload.homes.drain(..).filter_map(|home| home.upgrade()) {
+                 // One an upload copied to or from was moved before its copy, and is held.
+-                if let Some(homing) = image.homing() {
++                if let Some(mut homing) = image.homing() {
++                    if skip_zero.contains(&homing.first.image) {
++                        let _ = homing.skip_zero();
++                    }
+                     homes.push(homing);
+                     held.push(Held::Texture(image));
+                 }
+@@ -3016,6 +3030,32 @@ impl WorkState {
+                 group.unseen = 0;
+             }
+             group.unseen += 1;
++            if !group.overwritten.stopped {
++                if !segment.waits.is_empty() || !segment.binary_waits.is_empty() {
++                    group.overwritten.stopped = true;
++                } else {
++                    if let Some(ow) = &pending.gpu.overwritten {
++                        for &image in &ow.cleared {
++                            if !group.overwritten.blocked.contains(&image)
++                                && !group.overwritten.skip.contains(&image)
++                            {
++                                group.overwritten.skip.push(image);
++                            }
++                        }
++                        for &image in &ow.seen {
++                            if !group.overwritten.blocked.contains(&image) {
++                                group.overwritten.blocked.push(image);
++                            }
++                        }
++                        if ow.stopped {
++                            group.overwritten.stopped = true;
++                        }
++                    }
++                    if pending.gpu.segments.len() > 1 {
++                        group.overwritten.stopped = true;
++                    }
++                }
++            }
+         }
+         group.leans.join(&segment.overs);
+         if let Some(coherence::Recorded {
+@@ -3311,7 +3351,14 @@ impl WorkState {
+                 .map(|(_, pending, _)| (pending.seq, pending.value)),
+         );
+         let through = through.max(self.raised);
+-        let uploads = self.take_uploads(core, released, uploaded, through);
++        let skip_zero: Vec<vk::Image> = std::mem::take(&mut batch.overwritten.skip)
++            .into_iter()
++            .filter(|&image| {
++                !batch.backs.iter().any(|(_, copy, _)| copy.image == image)
++                    && !batch.overs.iter().any(|copy| copy.image == image)
++            })
++            .collect();
++        let uploads = self.take_uploads(core, released, uploaded, through, &skip_zero);
+         Some((value, alone.then_some(uploaded), uploads, batch))
+     }
+ 
+@@ -3744,7 +3791,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     }
+     if state.flush > 0 && !sent && !state.lost() {
+         let (earlier, value) = (state.progress, state.progress + 1);
+-        let uploads = state.take_uploads(core, &work.released, value, 0);
++        let uploads = state.take_uploads(core, &work.released, value, 0, &[]);
+         if !uploads.is_empty() {
+             state.progress = value;
+             drop(state);
+diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+index 9291aae..e8f265f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
+@@ -2,8 +2,9 @@
+ 
+ use super::listed_tests::profile;
+ use super::{
+-    checked, choose_lazily_allocated_memory_type, fd644_skip_scratch_zero, form,
+-    lazily_allocated_memory_types, skip_scratch_zero, transient_usage_candidates,
++    checked, choose_lazily_allocated_memory_type, fd644_skip_overwritten_zero,
++    fd644_skip_scratch_zero, form, image_overwritten_whole, lazily_allocated_memory_types,
++    skip_scratch_zero, transient_usage_candidates,
+ };
+ use crate::{
+     PixelFormat as PF, StorageMode as S, TextureDescriptor, TextureSwizzle, TextureType as TT,
+@@ -33,6 +34,161 @@ fn fd644_scratch_zero_selection_is_exact_and_has_a_rollback() {
+         name,
+         None
+     ));
++    assert!(fd644_skip_overwritten_zero(turnip, name, None));
++    assert!(fd644_skip_overwritten_zero(turnip, name, Some("1")));
++    assert!(!fd644_skip_overwritten_zero(turnip, name, Some("0")));
++}
++
++#[test]
++fn overwritten_home_zero_requires_full_single_subresource_clear_of_all_aspects() {
++    let whole = vk::ImageSubresourceRange {
++        aspect_mask: vk::ImageAspectFlags::COLOR,
++        base_mip_level: 0,
++        level_count: 1,
++        base_array_layer: 0,
++        layer_count: 1,
++    };
++    let full = vk::Rect2D {
++        offset: vk::Offset2D { x: 0, y: 0 },
++        extent: vk::Extent2D {
++            width: 720,
++            height: 1600,
++        },
++    };
++    let color = vk::ImageAspectFlags::COLOR;
++    let depth = vk::ImageAspectFlags::DEPTH;
++    let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
++    assert!(image_overwritten_whole(
++        color,
++        false,
++        whole,
++        [720, 1600],
++        false,
++        full,
++        true,
++        false,
++        false,
++    ));
++    assert!(!image_overwritten_whole(
++        color,
++        false,
++        whole,
++        [720, 1600],
++        false,
++        full,
++        false,
++        false,
++        false,
++    ));
++    assert!(!image_overwritten_whole(
++        color,
++        true,
++        whole,
++        [720, 1600],
++        false,
++        full,
++        true,
++        false,
++        false,
++    ));
++    assert!(!image_overwritten_whole(
++        color,
++        false,
++        vk::ImageSubresourceRange {
++            level_count: 2,
++            ..whole
++        },
++        [720, 1600],
++        false,
++        full,
++        true,
++        false,
++        false,
++    ));
++    assert!(!image_overwritten_whole(
++        color,
++        false,
++        vk::ImageSubresourceRange {
++            layer_count: 2,
++            ..whole
++        },
++        [720, 1600],
++        false,
++        full,
++        true,
++        false,
++        false,
++    ));
++    assert!(!image_overwritten_whole(
++        color,
++        false,
++        whole,
++        [720, 1600],
++        true,
++        full,
++        true,
++        false,
++        false,
++    ));
++    assert!(!image_overwritten_whole(
++        color,
++        false,
++        whole,
++        [720, 1600],
++        false,
++        vk::Rect2D {
++            extent: vk::Extent2D {
++                width: 640,
++                height: 1600,
++            },
++            ..full
++        },
++        true,
++        false,
++        false,
++    ));
++    assert!(image_overwritten_whole(
++        depth,
++        false,
++        vk::ImageSubresourceRange {
++            aspect_mask: depth,
++            ..whole
++        },
++        [720, 1600],
++        false,
++        full,
++        false,
++        true,
++        false,
++    ));
++    assert!(image_overwritten_whole(
++        ds,
++        false,
++        vk::ImageSubresourceRange {
++            aspect_mask: ds,
++            ..whole
++        },
++        [720, 1600],
++        false,
++        full,
++        false,
++        true,
++        true,
++    ));
++    assert!(!image_overwritten_whole(
++        ds,
++        false,
++        vk::ImageSubresourceRange {
++            aspect_mask: ds,
++            ..whole
++        },
++        [720, 1600],
++        false,
++        full,
++        false,
++        true,
++        false,
++    ));
+ }
+ 
+ #[test]
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 571e8e8..16737d9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -103,6 +103,11 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "let dump_spirv = std::env::var_os(\"M2V_DUMP_SPIRV\");",
+     ),
++    // OneiOS FD644: rollback toggle for skipping overwritten allocation-time clears.
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "std::env::var(\"ONEIOS_FD644_SKIP_OVERWRITTEN_ZERO\")",
++    ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+         "let driver_version = properties.properties.driver_version;",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index bb6dc1e..917d777 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1533,6 +1533,28 @@ pub(crate) struct Homing {
+     pub(crate) restore: Option<Restoring>,
+ }
+ 
++impl Homing {
++    /// Drops a plain color or depth-stencil zero clear when the draining submission
++    /// overwrites the entire image before any read, rewriting `first` to move straight
++    /// to the image's home layout. Returns the cleared bytes omitted.
++    pub(crate) fn skip_zero(&mut self) -> Option<u64> {
++        if self.buffer.is_some() || self.restore.is_some() {
++            return None;
++        }
++        let zero = self.zero.as_ref()?;
++        if !matches!(zero.zero, Zero::Color | Zero::DepthStencil) {
++            return None;
++        }
++        let zero = self.zero.take()?;
++        self.first = self
++            .first
++            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
++            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
++            .new_layout(zero.home.new_layout);
++        Some(zero.bytes)
++    }
++}
++
+ /// The move home of an image in place over host memory's import ([`Homing`]): the import's range
+ /// under the image, `size` bytes of `buffer` from `offset`, copied into `scratch` before the
+ /// image's move out of the undefined layout and back after it, each copy counted for `kind` in the
+@@ -1907,6 +1929,16 @@ impl Image {
+         matches!(self.zero, Some(Zero::Copy { .. }))
+     }
+ 
++    /// Its image handle when it is a standalone, single-plane, non-imported image
++    /// whose initial move home and plain zero clear are still owed.
++    pub(crate) fn unhomed_zero(&self) -> Option<vk::Image> {
++        (!self.homed.load(Ordering::Relaxed)
++            && matches!(self.zero, Some(Zero::Color | Zero::DepthStencil))
++            && self.plane.is_none()
++            && self.imported.is_none())
++        .then_some(self.image)
++    }
++
+     /// Its move home is owed, recorded by the next upload that holds it ([`homing`](Self::homing)):
+     /// a new image's, or a drawable's at each acquire. Under the work lock.
+     pub(crate) fn owe_home(&self) {
+@@ -6241,6 +6273,57 @@ pub(crate) fn fd644_skip_scratch_zero(
+         && setting.is_none_or(|value| value == "1")
+ }
+ 
++/// Select Android Turnip FD644 for skipping home clears overwritten whole by their
++/// draining batch; an explicit `0` restores eager allocation clears.
++pub(crate) fn fd644_skip_overwritten_zero(
++    driver: vk::DriverId,
++    name: &[u8],
++    setting: Option<&str>,
++) -> bool {
++    fd644_skip_scratch_zero(driver, name, setting)
++}
++
++/// Whether a render pass attachment clear overwrites every texel and aspect of a
++/// single-level, single-layer, non-volume, non-view image.
++#[expect(clippy::too_many_arguments, reason = "pure guard tested directly")]
++pub(crate) fn image_overwritten_whole(
++    aspects: vk::ImageAspectFlags,
++    is_view: bool,
++    whole: vk::ImageSubresourceRange,
++    extent: [u32; 2],
++    volume: bool,
++    render_area: vk::Rect2D,
++    color_clear: bool,
++    depth_clear: bool,
++    stencil_clear: bool,
++) -> bool {
++    let known =
++        vk::ImageAspectFlags::COLOR | vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
++    if is_view
++        || volume
++        || whole.base_mip_level != 0
++        || whole.level_count != 1
++        || whole.base_array_layer != 0
++        || whole.layer_count != 1
++        || aspects.is_empty()
++        || !known.contains(aspects)
++    {
++        return false;
++    }
++    if render_area.offset != (vk::Offset2D { x: 0, y: 0 })
++        || render_area.extent
++            != (vk::Extent2D {
++                width: extent[0],
++                height: extent[1],
++            })
++    {
++        return false;
++    }
++    (!aspects.contains(vk::ImageAspectFlags::COLOR) || color_clear)
++        && (!aspects.contains(vk::ImageAspectFlags::DEPTH) || depth_clear)
++        && (!aspects.contains(vk::ImageAspectFlags::STENCIL) || stencil_clear)
++}
++
+ /// A memoryless colour whose only valid reads are attachment reads within its encoder.
+ /// Keep emulated words, extra planes, layered/mipmapped targets and persistent textures zeroed.
+ fn skip_scratch_zero(d: &TextureDescriptor, plan: &Plan) -> bool {
+@@ -10410,6 +10493,23 @@ pub(crate) trait TextureObject {
+         self.object().imaged().home
+     }
+ 
++    /// Whether this texture is a view of another texture rather than owning its image.
++    fn is_view(&self) -> bool {
++        self.object().view.is_some()
++    }
++
++    /// Its image handle if it still owes its initial home move and plain zero clear.
++    fn unhomed_zero(&self) -> Option<vk::Image> {
++        self.object().image_of().and_then(|image| image.unhomed_zero())
++    }
++
++    /// Every aspect of its underlying image.
++    fn image_aspects(&self) -> vk::ImageAspectFlags {
++        self.object()
++            .image_of()
++            .map_or(vk::ImageAspectFlags::empty(), |image| image.aspects)
++    }
++
+     /// Every level and layer of its image, every aspect.
+     fn whole(&self) -> vk::ImageSubresourceRange {
+         let root = match &self.object().view {
+-- 
+2.98.0
+

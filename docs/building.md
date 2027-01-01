@@ -102,7 +102,7 @@ OS launchd cache intact and does not migrate an existing Data store.
 | python3 | the kernel build only, for other projects' pinned scripts it runs (UniXNU's driver and its scripts, Droid-VM's `build-droidvm-gpu.py`, xnu-linux-toolchain's `iig`), and the Metal plug-in's (section 9). Nothing of this project is Python since 2026-11-21 | the host's |
 | Rust 1.88+ (`cargo`; rustup) with `rustfmt` and `clippy` | the runtime (section 4: the Cargo workspace `runtime/Cargo.toml`, [runtime/RUST.md](../runtime/RUST.md)); `tools/oneios-tool`: the kernel's board archives and build record (section 2), the kernel collection's build (section 3), the image tools and the phone workflow (section 10) | the build scripts run `cargo build --release --manifest-path tools/oneios-tool/Cargo.toml --target-dir tools/oneios-tool/target` (whatever `CARGO_TARGET_DIR` says) when the binary is missing or older than its sources (`scripts/lib/oneios-tool.sh`); `ONEIOS_TOOL=PATH` names a built one. Built with 1.98.0; needs a C compiler (`sha2`'s `asm`). The runtime and `oneios-tool build package` (which also builds oneios-tool for the phone) need `rustup target add aarch64-linux-android aarch64-unknown-none` (the phone's programs; the bare-metal task stub and test kernel) and `rustup component add rustfmt clippy` (the host tests' `lint` part); CI installs the same (`.github/scripts/setup-build.sh`) |
 | clang (stock, recent) | the kernel; the host tests' build of drm2kgsl's C (`runtime/xnuhost/drm2kgsl/build.rs` takes `$CC`, else `cc`) | the kernel build uses stock clang plus xnu-linux-toolchain's ld64 (set up by the kernel scripts, no root) |
-| libdispatch with BlocksRuntime (Linux only) | the kernel's toolchain (cctools' ld64) | Arch: `libdispatch` (6.2.2 on the PC of 2026-11-12: `/usr/include/dispatch`, `/usr/lib/libdispatch.so`, `libBlocksRuntime.so`); Debian/Ubuntu: `libdispatch-dev libblocksruntime-dev`. Without it `kernel/linux/setup-toolchain.sh` stops and no kernel builds. Also git, cmake, make, flex, bison, autoconf, automake, pkg-config ([kernel/README.md](../kernel/README.md)) |
+| libdispatch with BlocksRuntime (Linux only) | the kernel's toolchain and iOS user-space linker (cctools' ld64) | Arch: `libdispatch` (6.2.2 on the PC of 2026-11-12: `/usr/include/dispatch`, `/usr/lib/libdispatch.so`, `libBlocksRuntime.so`); Debian/Ubuntu: `libdispatch-dev libblocksruntime-dev`. The iOS linker setup also accepts Swift's copy outside the system paths (section 9). Without it `kernel/linux/setup-toolchain.sh` stops and no kernel builds. Also git, cmake, make, flex, bison, autoconf, automake, pkg-config ([kernel/README.md](../kernel/README.md)) |
 | Android NDK 28.2 | xnuhost, the helpers, the phone tools | `$HOME/Android/Sdk/ndk/28.2.13676358` (Linux), `$HOME/Library/Android/sdk/ndk/28.2.13676358` (macOS), or `$NDK` / `$ANDROID_NDK_HOME` |
 | Android SDK build-tools (`d8`) and a JDK (`javac`) | the display helper's dex | the newest `build-tools/*/d8` beside the NDK's SDK; on a Mac the Homebrew JDK 17 (`brew install openjdk@17`), elsewhere `javac` from `PATH` |
 | Apple's `container` 1.7.1 (Mac only) | the runtime's host tests from a Mac | `brew install container`, then `container system start`; `runtime/host-tests.sh`, section 4 |
@@ -571,6 +571,33 @@ command to print the limits inherited from the runner.
 cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- --test-threads=8
 prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikernel/Cargo.toml fileport -- --test-threads=8
 ```
+
+The native Metal runtime's scratch-initialization regressions use public
+authored shaders, CPU Vulkan, `llvm-as` and the Khronos validation layer.
+On Linux x86-64 with Docker or Podman, use the prepared source's pinned
+lavapipe image for execution (Mesa, LLVM, loader and layers together), not
+the host distribution's Vulkan packages. Test compilation stays on the host.
+Prepare the pinned sources through the normal builder, then run from that
+workspace with the native GPU build's Rust nightly:
+
+```sh
+oneios-tool build ikernel gpu --gpu-parts sources
+cd out/ikernel-cache/gpu/src/metal2vulkan
+scripts/lavapipe-image/lavapipe-image ensure
+cargo +nightly-2026-11-03 generate-lockfile
+export CARGO_TARGET_DIR="$PWD/../../cargo-runtime-tests"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/scripts/lavapipe-image/lavapipe-image run --read $CARGO_TARGET_DIR --env METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1 --"
+RUSTFLAGS="--cfg m2v_cpu_icd" cargo +nightly-2026-11-03 test --locked -p metal2vulkan-runtime --lib -- \
+  --test-threads=1 --nocapture texture::memoryless_transient_tests:: tests::memoryless:: \
+  tests::present::on_device::every_device_renders_into_a_drawable_and_signals_its_present
+```
+
+Non-release `ikernel-android` CI runs that selection and retains
+`ci-native-gpu-tests/scratch-tests.log` and the test workspace's generated
+`scratch-tests.Cargo.lock` (the pinned source does not include one). The image
+checks exact package versions against its pin and conformance ledger; no
+host layer or ICD paths are passed into it. It does not establish M55 frame rate
+or icon correctness in SpringBoard. See [the device validation](m55.md).
 
 ### Native runtime (`build ikernel` and `phone ikernel`)
 
@@ -1195,6 +1222,23 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
   phone's GPU, panel, HALs, SELinux and KernelSU.
 
 ## 6. On the phone
+
+For the experimental Galaxy M55's separate `/data/local/tmp/oneios-m55`
+installation, use the [standalone recovery procedure](m55.md#standalone-volume-key-return-regression-2026-12-31).
+The updated launcher requires a matching native volume guard and refuses
+takeover before stopping Android if readiness fails. The native guard and
+launcher `d099fea` are installed on SM-M558B. On 2026-12-31, `--check-keys`
+detected the physical volume chord with Android running. The main session
+verified exit 0, running `zygote` and `surfaceflinger`, and no leftover guard.
+Read-only SurfaceFlinger property and composer readiness checks also exited 0
+without changing services.
+This mode neither feeds watchdogs nor stops or starts services; a return request
+or guard failure exits nonzero. The result validates the Android-running key
+check, not takeover or service restoration. No new GPU library is installed,
+and the authorized 600-second iOS trial has not run; it awaits passing build/tests.
+See the linked procedure for focused host fixtures that preserve their trees
+under ignored `out/`. This is separate from the supported OneOS switch workflow
+below.
 
 With iOS stopped, use **Jailbreak and hardware options** in the full Android app or run
 `oneios-tool phone ikernel install-jailbreak` after building the archive. If the app reports a missing
@@ -2844,6 +2888,14 @@ scripts/bg.sh ios-ld scripts/setup/ios-toolchain.sh --ld      # Linux, once: ld6
 scripts/setup/ios-toolchain.sh --tbd     # once per image set: the iOS 27 stubs -> out/ios27-tbd (about 5 s)
 scripts/setup/ios-toolchain.sh --test   # builds, signs and checks out/ios-test/hello
 ```
+
+On Linux, `--ld` uses system libdispatch when `/usr/include/dispatch/dispatch.h` exists. Otherwise it searches
+Swift's headers in `/usr/lib/swift`, `/usr/lib/swift/usr/lib/swift`, `/usr/share/swift/usr/lib/swift` and
+`/usr/local/swift/usr/lib/swift`. It uses a valid `ldconfig` library entry, falling back to `linux/libdispatch.so`
+or `libdispatch.so` beside those headers when the cache is empty, stale or unavailable. The selected directory
+is passed to configure for linking and kept in the installed tools' runtime search path; Swift's libraries
+do not need to be registered with `ldconfig`. Run `bash scripts/setup/test-ios-toolchain.sh` for the offline
+mock regression (no downloads or compiler builds; fixtures are retained in `out/tests/ios-toolchain.*`).
 
 `--tbd` (`oneios-tool ios tbds`) reads the cache from `out/ios27-cache/`; when that copy is not there it first
 copies `/System/Library/Caches/com.apple.dyld` out of `out/image/24B156/systemos.img` into it with the tool's own APFS

@@ -5,6 +5,119 @@ and applies the upstream manifest, the numbered mail patches here in filename or
 then the [userland patches](../../../../userland/metal/ikernel-patches/metal2vulkan).
 Each patch is a separate commit. The gaps preserve existing patch numbers.
 
+## FD644 overwritten home zero elision and diagnostics
+
+[0047](0047-fd644-skip-overwritten-home-zero.patch) skips allocation-time plain
+`Zero::Color` / `Zero::DepthStencil` clears on Android Turnip Adreno 644 when the
+exact submission draining an image's upload home move overwrites the entire
+single-level, single-layer, non-volume, non-view image across all aspects in a
+full-`render_area` `LoadAction::Clear` (or colour `DontCare`) render pass inside
+the batch's wait-free leading segment before any prior `hold_texture`, unbound
+read, `backs`, or `overs` copy touches it. It rewrites `Homing::first` directly
+to the image's home layout. `ONEIOS_FD644_SKIP_OVERWRITTEN_ZERO=0` restores eager
+allocation clears.
+
+[0048](0048-fd644-diag-restarts-and-clears.patch) adds opt-in diagnostics behind
+`ONEIOS_FD644_DIAG=1` (zero allocations and zero locks when unset): device
+capability line (including `unified_layouts`, `raster_order_all`, and
+`lazily_allocated`), per-site render-pass restart counters (with `barrier` and
+`unslotted_read` shown under `other`), and top-20 cleared/skipped texture shapes
+tagged with the skip/keep reason (`Skipped`, `Standalone`, `CurrentHolding`,
+`NotCleared`, `Stopped`, `Blocked`, `Collided`, `OtherHoming`), printed every
+30 s and on device drop.
+
+Both patches are replay-verified across all 144 patches (92 upstream + 40
+runtime + 12 userland) with `git apply --check`, `git diff --check`, and
+`tests::one_path` allowlist checks. Not yet compiled or executed on Android or
+lavapipe (no local NDK/CI auth in this environment).
+
+## FD644 memoryless scratch initialization
+
+[0043](0043-fd644-skip-memoryless-home-zero.patch) avoids clearing eligible
+memoryless scratch twice on Android Turnip Adreno 644: once at allocation and
+again when its render pass begins. Only standalone, render-only, single-level,
+single-layer, single-sample 2D colours qualify. Initial memoryless contents are
+undefined; valid first use still gets the explicit clear or the existing zero
+clear for `DontCare`. All attachment-read barriers and interrupted-pass stores
+remain. Ordinary textures, depth/stencil, emulated words, XR/extra planes and
+more complex descriptors retain their initialization.
+
+The default is scoped to Android `Turnip Adreno (TM) 644`. Set
+`ONEIOS_FD644_SKIP_SCRATCH_ZERO=0` before opening the device to roll back.
+Other GPUs, GMEM policy, Metal capabilities and thermal controls are unchanged.
+The startup line `FD644 memoryless scratch: pass clears kept, allocation zeros omitted`
+identifies the enabled path. The existing `rt-diag memory` counters measure
+remaining allocation clears, not render-pass clears.
+
+The patch includes pure profile/descriptor guards and a Vulkan pixel regression
+for scratch clears, interruption/reload and ordinary texture initialization.
+From the prepared Metal2Vulkan root on a Linux x86-64 host with Docker or
+Podman and the pinned Rust toolchain, use upstream's `lavapipe-image` helper.
+Its image pins Mesa 26.2.4, LLVM 23.1.1, and Vulkan loader and Khronos
+validation layers 1.4.363.0. Cargo compiles on the host; its runner executes
+the same 18-test selection inside the image:
+
+```sh
+scripts/lavapipe-image/lavapipe-image ensure
+scripts/lavapipe-image/lavapipe-image run -- llvm-as --version
+cargo +nightly-2026-11-03 generate-lockfile
+export CARGO_TARGET_DIR="$PWD/target/cpuicd"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/scripts/lavapipe-image/lavapipe-image run --read $CARGO_TARGET_DIR --env METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1 --"
+RUSTFLAGS="--cfg m2v_cpu_icd" \
+  cargo +nightly-2026-11-03 test --locked -p metal2vulkan-runtime --lib -- \
+  --test-threads=1 --nocapture texture::memoryless_transient_tests:: tests::memoryless:: \
+  tests::present::on_device::every_device_renders_into_a_drawable_and_signals_its_present
+```
+
+CI runs this selection after the non-release Android GPU build and saves
+`ci-native-gpu-tests/scratch-tests.log`. Tagged releases skip this test step;
+run host tests before releasing. The Android library compiled in run
+`52980202471`, but the regression binary did not compile: the drawable
+load-mapping test still used the old `Pass::check` API.
+[0044](0044-check-drawable-loads-with-a-pass-instance.patch) checks each
+descriptor into a fresh pass, retaining its load-op and pixel assertions.
+It is a separate test-only adaptation and replaces no upstream patch.
+CI also executes that drawable test, checking retained and cleared pixels.
+Run `52985917298` then compiled the Android library and ran this selection:
+11 passed and 6 failed. Five shader fixtures rejected the old LLVM assembler;
+one descriptor test found `BGRA10XR` still qualifying for skipped zeroing.
+`Plan::extended` denotes Vulkan's extended-usage flag, not Metal XR emulation.
+[0045](0045-keep-emulated-scratch-initialized.patch) separately requires
+`FormatEmulation::Direct`, adds explicit single-plane XR regression coverage
+and keeps every earlier descriptor case. It replaces no upstream patch.
+
+The latest scratch CI run,
+[52990059391](https://github.com/console-ramoops/OneiOS/actions/runs/52990059391),
+reported 16 passed and 2 failed on CPU Vulkan (llvmpipe, Mesa 25.2.8). The
+Private baseline attempted CPU readback and received
+`Refused(TextureBytesPrivate)`. Separately, the interrupted MSAA resolve
+still has a boundary-row pixel mismatch; that failure remains unresolved.
+
+[0046](0046-read-private-scratch-through-shared-blit.patch) corrects only
+the Private baseline's readback. It keeps the source Private and uses the
+GPU blit API to copy its full image into a Shared texture. The destination
+is filled with a nonzero sentinel and checked before measuring the Private
+allocation. After flushing and waiting for that allocation's initialization,
+the test still requires exactly one clear and `private.image_size()` cleared
+bytes, excluding the Shared destination's initialization. The blit retains
+both textures until its command buffer retires and completes before the
+full-image zero comparison. All DontCare, Clear, interruption, store and
+rollback assertions remain; the MSAA test and runtime code are unchanged.
+It replaces no upstream patch.
+
+All 142 upstream and local patches, including 0046, applied separately from
+the pinned source archive with `git apply --check` before each application on
+2026-12-31. After formatting, the replay's corrected source files matched the
+reviewed workspace (`out/m55-gpu-work/verify-0046-series.log`). Runtime and
+replay `cargo fmt --all --check` and static invariants passed. Local review
+of 0046 checked forward application against
+the prepared 0045 source and reverse application against the prepared replay,
+where 0046 was already applied. The source diff is confined to the Private
+readback, with its exact clear accounting and existing assertions retained.
+These are source checks; 0046 has no compiled or executed test result, and
+the corrected GPU selection still needs a passing CI run. No changed GPU
+library is installed; phone not booted, with no performance improvement claimed.
+
 ## Integer imageblock writes
 
 [0027](0027-key-integer-imageblock-slice-types.patch) lets a compute kernel use the

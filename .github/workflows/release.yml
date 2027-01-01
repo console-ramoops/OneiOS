@@ -381,6 +381,7 @@ jobs:
           test -x "$ONEIOS_TOOL"
           runtime/package/elf-check-test.sh
           kernel/tests/host.sh
+          bash scripts/setup/test-ios-toolchain.sh
           # Keep discovering new host scripts automatically; only the two sharded explicitly are excluded.
           git ls-files -z '*/tests/host.sh' > "$RUNNER_TEMP/host-suites"
           while IFS= read -r -d '' suite; do
@@ -639,12 +640,7 @@ jobs:
           done
           need_pkgs=()
           if [ -z "$cc" ]; then
-            if [ ! -f /etc/apt/sources.list.d/llvm-23.list ]; then
-              curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-                | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
-              echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" \
-                | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
-            fi
+            bash .github/scripts/native-gpu-apt.sh llvm23-source
             need_pkgs+=(clang-23)
           fi
           ld_bin="${IOS_LD:-out/ios-toolchain/cctools/bin/ld}"
@@ -1183,6 +1179,7 @@ jobs:
             out/ikernel-cache/gpu/src/reims-vgpu
             out/ikernel-cache/gpu/src/metal2vulkan
             out/ikernel-cache/gpu/cargo-reims
+            out/ikernel-cache/gpu/cargo-runtime-tests
           key: ci-native-reims-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-gpu-toolchain.outputs.key }}-${{ hashFiles('tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs', 'tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs', 'runtime/ikernel-gpuhost/patches/reims-vgpu/**', 'runtime/ikernel-gpuhost/patches/metal2vulkan/**', 'userland/metal/ikernel-patches/reims-vgpu/**', 'userland/metal/ikernel-patches/metal2vulkan/**') }}
       - name: Restore the Turnip build cache
         id: native-turnip-cache
@@ -1196,6 +1193,52 @@ jobs:
           key: ci-native-turnip-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-gpu-toolchain.outputs.key }}-${{ hashFiles('tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs', 'tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs', 'runtime/ikernel-gpuhost/patches/mesa/**', 'runtime/ikernel-gpuhost/patches/libadrenotools/**', 'userland/metal/ikernel-patches/mesa/**', 'userland/metal/ikernel-patches/libadrenotools/**') }}
       - name: Build native Android ports, Reims library and compiler, Vulkan shim, hooks and Turnip
         run: '"$ONEIOS_TOOL" build ikernel rust gpuhost gpu --gpu-parts lib,driver'
+      - name: Restore pinned CPU Vulkan image downloads
+        id: native-vulkan-cache
+        if: needs.plan.outputs.release != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ~/.cache/m2v-lavapipe-image
+          key: ci-native-lavapipe-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('out/ikernel-cache/gpu/src/metal2vulkan/scripts/lavapipe-image/**') }}
+      - name: Test memoryless scratch and drawable load contents
+        if: needs.plan.outputs.release != 'true'
+        working-directory: out/ikernel-cache/gpu/src/metal2vulkan
+        env:
+          RUSTFLAGS: --cfg m2v_cpu_icd
+          CARGO_TARGET_DIR: ${{ github.workspace }}/out/ikernel-cache/gpu/cargo-runtime-tests
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          {
+            # Keep Mesa, LLVM, the loader and validation at the prepared source's
+            # conformance pin. Compile on the host, execute in its upstream image.
+            scripts/lavapipe-image/lavapipe-image ensure
+            scripts/lavapipe-image/lavapipe-image run -- llvm-as --version
+            # The source-only Metal workspace does not ship Cargo.lock; the
+            # Android library build resolves it from the separate Reims workspace.
+            cargo +nightly-2026-11-03 generate-lockfile
+            cp Cargo.lock "$GITHUB_WORKSPACE/out/ikernel/scratch-tests.Cargo.lock"
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/scripts/lavapipe-image/lavapipe-image run --read $CARGO_TARGET_DIR --env METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1 --"
+            cargo +nightly-2026-11-03 test --locked -p metal2vulkan-runtime --lib -- \
+              --test-threads=1 --nocapture texture::memoryless_transient_tests:: tests::memoryless:: \
+              tests::present::on_device::every_device_renders_into_a_drawable_and_signals_its_present
+          } 2>&1 | tee "$GITHUB_WORKSPACE/out/ikernel/scratch-tests.log"
+      - name: Save pinned CPU Vulkan image downloads from trusted main
+        if: ${{ success() && needs.plan.outputs.release != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-vulkan-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
+        with:
+          path: ~/.cache/m2v-lavapipe-image
+          key: ${{ steps.native-vulkan-cache.outputs.cache-primary-key }}
+      - name: Retain native GPU regression results
+        if: ${{ always() && needs.plan.outputs.release != 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-native-gpu-tests
+          path: |
+            out/ikernel/scratch-tests.log
+            out/ikernel/scratch-tests.Cargo.lock
+          if-no-files-found: warn
+          retention-days: 3
       - name: Record the native binaries' provenance and checksums
         working-directory: out/ikernel
         run: |
@@ -1222,6 +1265,7 @@ jobs:
             out/ikernel-cache/gpu/src/reims-vgpu
             out/ikernel-cache/gpu/src/metal2vulkan
             out/ikernel-cache/gpu/cargo-reims
+            out/ikernel-cache/gpu/cargo-runtime-tests
           key: ${{ steps.native-reims-cache.outputs.cache-primary-key }}
       - name: Save the Turnip build cache
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.native-turnip-cache.outputs.cache-hit != 'true' }}

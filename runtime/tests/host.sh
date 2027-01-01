@@ -25,6 +25,7 @@ esac
 export NDK=${NDK:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$HOME/Android/Sdk/ndk/28.2.13676358}}}
 if [ "$mode" = all ] || [ "$mode" = unit ]; then
   sh tests/return-chord.sh
+  sh tests/m55-return.sh
   sh tests/pdn.sh
   # Keep the 55 C battery return covered by GitHub CI as well as the standalone suite.
   sh scripts/test-cpu-cap.sh

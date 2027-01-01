@@ -14,3 +14,9 @@ and `cargo test --offline -p metal2vulkan-runtime --lib texture_barrier`
 on macOS, with all three barrier tests passing. These are host checks.
 The full runtime library test run passed 438 tests and ignored 2. See
 [GPU documentation](../../../../docs/gpu.md) for phone validation status.
+
+`0014-fd644-pre-move-seen-feedback-general.patch` records descriptor shapes that
+hit `feedback_moves()` on Android Turnip Adreno (TM) 644 in a lock-free 64-slot
+table and pre-moves safe `GENERAL` colour targets matching those shapes at pass
+begin (rollback: `ONEIOS_FD644_PRE_MOVE_GENERAL=0`). Other devices keep `0006`'s
+`GENERAL` behavior unchanged.
